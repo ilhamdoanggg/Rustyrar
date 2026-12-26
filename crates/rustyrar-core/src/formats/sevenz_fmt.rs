@@ -1,6 +1,7 @@
+use sevenz_rust::lzma::LZMA2Options;
 use sevenz_rust::{
-    AesEncoderOptions, Password, SevenZArchiveEntry, SevenZMethod, SevenZMethodConfiguration,
-    SevenZReader, SevenZWriter,
+    AesEncoderOptions, Password, SevenZArchiveEntry, SevenZMethodConfiguration, SevenZReader,
+    SevenZWriter,
 };
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -72,13 +73,10 @@ pub fn create_7z(
     tracker.set_totals(file_count, total_bytes);
 
     let mut writer = SevenZWriter::create(output_path).map_err(|e| map_7z_error(e, false))?;
-    let base_method = match level {
-        CompressionLevel::Store => SevenZMethodConfiguration::new(SevenZMethod::COPY),
-        _ => {
-            let _preset = level.sevenz_level();
-            SevenZMethodConfiguration::new(SevenZMethod::LZMA2)
-        }
-    };
+    // sevenz-rust can read the COPY method but not write it, so `Store` uses the lowest LZMA2
+    // preset instead of failing.
+    let base_method: SevenZMethodConfiguration =
+        LZMA2Options::with_preset(level.sevenz_level()).into();
 
     if let Some(pw) = password {
         writer.set_content_methods(vec![

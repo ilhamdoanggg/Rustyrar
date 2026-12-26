@@ -234,7 +234,9 @@ export function CreateArchiveDialog({
                   </SelectTrigger>
                   <SelectContent>
                     <SelectGroup>
-                      <SelectItem value="store">Store (fastest, 0%)</SelectItem>
+                      <SelectItem value="store">
+                        {format === "seven_z" ? "Store (fastest, minimal)" : "Store (fastest, 0%)"}
+                      </SelectItem>
                       <SelectItem value="fast">Fast</SelectItem>
                       <SelectItem value="normal">Normal</SelectItem>
                       <SelectItem value="maximum">Maximum</SelectItem>
