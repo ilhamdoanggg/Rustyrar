@@ -539,4 +539,89 @@ fn multivolume_rar_resolution_missing_parts_and_folder_stems() {
     fs::remove_file(tmp.path().join("film.part2.rar")).unwrap();
     let err = resolve_volume_set(&tmp.path().join("film.part1.rar")).unwrap_err();
     assert!(err.to_string().contains("film.part2.rar"));
+/// Bytes that do not compress on their own, the same on every run.
+fn incompressible_bytes(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+#[test]
+fn sevenz_compression_level_is_applied() {
+    let tmp = TempDir::new().unwrap();
+    let cancel = CancelToken::new();
+
+    // The second half repeats the first one 1.125 MiB later. The 1 MiB dictionary of `Fast` cannot
+    // reach that far back, the larger dictionary of `Maximum` can.
+    let half = incompressible_bytes(1152 * 1024);
+    let data = [half.as_slice(), half.as_slice()].concat();
+    let src = tmp.path().join("repeat.bin");
+    fs::write(&src, &data).unwrap();
+
+    let pack = |level: CompressionLevel, name: &str| -> u64 {
+        let archive_path = tmp.path().join(format!("{name}.7z"));
+        create_archive(
+            &CreateOptions {
+                inputs: vec![src.clone()],
+                output_path: archive_path.clone(),
+                format: ArchiveFormat::SevenZ,
+                level,
+                password: None,
+                threads: 0,
+            },
+            &ProgressTracker::noop("create"),
+            &cancel,
+        )
+        .unwrap();
+
+        let out_dir = tmp.path().join(format!("{name}_out"));
+        extract_archive(
+            &ExtractOptions {
+                archive_path: archive_path.clone(),
+                target: ExtractTarget::Custom(out_dir.clone()),
+                password: None,
+                selected_entries: vec![],
+                overwrite: true,
+            },
+            0,
+            &ProgressTracker::noop("extract"),
+            &cancel,
+        )
+        .unwrap();
+        assert!(
+            fs::read(out_dir.join("repeat.bin")).unwrap() == data,
+            "{name} archive did not extract to the same bytes"
+        );
+        fs::metadata(&archive_path).unwrap().len()
+    };
+
+    // `Store` has no size to check, it only has to write an archive that extracts again.
+    pack(CompressionLevel::Store, "store");
+    let fast = pack(CompressionLevel::Fast, "fast");
+    let normal = pack(CompressionLevel::Normal, "normal");
+    let maximum = pack(CompressionLevel::Maximum, "maximum");
+
+    let len = data.len() as u64;
+    assert!(fast > len * 9 / 10, "fast looked back too far: {fast}");
+    assert!(normal < len * 6 / 10, "normal missed the repeat: {normal}");
+    assert!(
+        maximum < len * 6 / 10,
+        "maximum missed the repeat: {maximum}"
+    );
+}
+
+#[test]
+fn sevenz_level_maps_to_lzma2_preset() {
+    assert_eq!(CompressionLevel::Store.sevenz_level(), 0);
+    assert_eq!(CompressionLevel::Fast.sevenz_level(), 1);
+    assert_eq!(CompressionLevel::Normal.sevenz_level(), 5);
+    assert_eq!(CompressionLevel::Maximum.sevenz_level(), 9);
+
 }

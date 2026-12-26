@@ -125,27 +125,38 @@ final class FinderSync: FIFinderSync {
 
     @objc private func openWithRustyRAR(_ sender: AnyObject?) {
         guard let url = FIFinderSyncController.default().selectedItemURLs()?.first else { return }
-        launchHostApp(arguments: [url.path])
+        openCustomURL(action: "open", items: [
+            URLQueryItem(name: "path", value: url.path),
+        ])
     }
 
     @objc private func extractHere(_ sender: AnyObject?) {
         let urls = FIFinderSyncController.default().selectedItemURLs() ?? []
         for url in urls where Self.isArchive(url) {
-            launchHostApp(arguments: ["extract", "--here", url.path])
+            openCustomURL(action: "extract", items: [
+                URLQueryItem(name: "mode", value: "here"),
+                URLQueryItem(name: "path", value: url.path),
+            ])
         }
     }
 
     @objc private func extractToFolder(_ sender: AnyObject?) {
         let urls = FIFinderSyncController.default().selectedItemURLs() ?? []
         for url in urls where Self.isArchive(url) {
-            launchHostApp(arguments: ["extract", "--to-folder", url.path])
+            openCustomURL(action: "extract", items: [
+                URLQueryItem(name: "mode", value: "to-folder"),
+                URLQueryItem(name: "path", value: url.path),
+            ])
         }
     }
 
     @objc private func extractSelectedArchivesHere(_ sender: AnyObject?) {
         let urls = FIFinderSyncController.default().selectedItemURLs() ?? []
         for url in urls where Self.isArchive(url) {
-            launchHostApp(arguments: ["extract", "--here", url.path])
+            openCustomURL(action: "extract", items: [
+                URLQueryItem(name: "mode", value: "here"),
+                URLQueryItem(name: "path", value: url.path),
+            ])
         }
     }
 
@@ -155,9 +166,11 @@ final class FinderSync: FIFinderSync {
         let parent = urls[0].deletingLastPathComponent()
         let outputName = Self.defaultArchiveName(for: urls)
         let outputURL = Self.uniqueOutputURL(in: parent, baseName: outputName)
-        var args = ["create", outputURL.path]
-        args.append(contentsOf: urls.map(\.path))
-        launchHostApp(arguments: args)
+        var items = [URLQueryItem(name: "output", value: outputURL.path)]
+        for url in urls {
+            items.append(URLQueryItem(name: "input", value: url.path))
+        }
+        openCustomURL(action: "create", items: items)
     }
 
     // MARK: - Helpers
@@ -169,21 +182,16 @@ final class FinderSync: FIFinderSync {
         return item
     }
 
-    private func launchHostApp(arguments: [String]) {
-        guard let appURL = hostAppURL() else {
-            NSLog("RustyRARFinderSync: could not locate host RustyRAR.app bundle")
+    private func openCustomURL(action: String, items: [URLQueryItem]) {
+        var components = URLComponents()
+        components.scheme = "rustyrar"
+        components.host = action
+        components.queryItems = items
+        guard let url = components.url else {
+            NSLog("RustyRARFinderSync: failed to build custom URL for \(action)")
             return
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.arguments = arguments
-        config.createsNewApplicationInstance = true
-        config.activates = true
-
-        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, error in
-            if let error {
-                NSLog("RustyRARFinderSync: failed to launch host app: \(error.localizedDescription)")
-            }
-        }
+        NSWorkspace.shared.open(url)
     }
 
     private func hostAppURL() -> URL? {

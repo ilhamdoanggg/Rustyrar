@@ -14,7 +14,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -68,7 +68,7 @@ jobs:
           makensis "/DAPP_VERSION=$ver" "/DOUT_FILE=..\target\release\RustyRAR-v$ver-windows-x64-setup.exe" "scripts\installer.nsi"
 
       - name: Upload Windows installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-installer
           path: target/release/RustyRAR-v${{ steps.version.outputs.version }}-windows-x64-setup.exe
@@ -78,10 +78,12 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -97,17 +99,15 @@ jobs:
             VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/rustyrar-native/Cargo.toml | head -n 1)"
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
 
-      - name: Build RustyRAR.app with Finder Sync Extension
+      - name: Build RustyRAR.app with Finder Sync Extension (Universal)
         run: |
           chmod +x macos/build-app.sh
-          ./macos/build-app.sh
+          ./macos/build-app.sh --universal
 
       - name: Package DMG
         run: |
           VER="${{ steps.version.outputs.version }}"
-          ARCH="${{ steps.version.outputs.arch }}"
           STAGING="$(mktemp -d)"
           cp -R "crates/rustyrar-native/target/release/RustyRAR.app" "$STAGING/RustyRAR.app"
           ln -s /Applications "$STAGING/Applications"
@@ -116,14 +116,14 @@ jobs:
             -volname "RustyRAR" \
             -srcfolder "$STAGING" \
             -ov -format UDZO \
-            "target/release/RustyRAR-v${VER}-macos-${ARCH}.dmg"
+            "target/release/RustyRAR-v${VER}-macos-universal.dmg"
           rm -rf "$STAGING"
 
       - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-dmg
-          path: target/release/RustyRAR-v${{ steps.version.outputs.version }}-macos-${{ steps.version.outputs.arch }}.dmg
+          path: target/release/RustyRAR-v${{ steps.version.outputs.version }}-macos-universal.dmg
           if-no-files-found: error
 
   release:
@@ -132,7 +132,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

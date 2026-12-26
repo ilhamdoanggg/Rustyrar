@@ -417,6 +417,8 @@ struct RustyRarApp {
     select_anchor: Option<String>,
     last_error: Option<String>,
     toast: Option<String>,
+    preview_temp_dir: Option<PathBuf>,
+    pending_open_after_extract: Option<PathBuf>,
 
     // Create archive modal
     show_create: bool,
@@ -483,6 +485,8 @@ impl RustyRarApp {
             select_anchor: None,
             last_error: None,
             toast: None,
+            preview_temp_dir: None,
+            pending_open_after_extract: None,
             show_create: false,
             create_inputs: Vec::new(),
             create_format: ArchiveFormat::Zip,
@@ -521,6 +525,8 @@ impl RustyRarApp {
             })),
             quick_close_at: None,
         };
+
+        cleanup_stale_preview_dirs();
 
         match mode {
             LaunchMode::Normal(Some(p)) => app.open_archive(p),
@@ -705,6 +711,30 @@ impl RustyRarApp {
     /// Full paths of the selected rows. An empty list means "the whole archive".
     fn selection_for_extract(&self) -> Vec<String> {
         self.selected.iter().cloned().collect()
+    }
+
+    fn open_file_in_temp(&mut self, archive_path: PathBuf, entry_path: String) {
+        let temp_dir = match &self.preview_temp_dir {
+            Some(dir) => dir.clone(),
+            None => {
+                let dir = std::env::temp_dir()
+                    .join(format!("rustyrar-preview-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&dir);
+                self.preview_temp_dir = Some(dir.clone());
+                dir
+            }
+        };
+        let mut target_file = temp_dir.clone();
+        for comp in entry_path.split('/').filter(|s| !s.is_empty()) {
+            target_file.push(comp);
+        }
+        self.pending_open_after_extract = Some(target_file);
+        self.start_extract(
+            archive_path,
+            ExtractTarget::Custom(temp_dir),
+            vec![entry_path],
+            true,
+        );
     }
 
     fn start_extract(
@@ -1201,22 +1231,37 @@ impl RustyRarApp {
                 OpResult::Extract(Err(_)) | OpResult::Create(Err(_)) | OpResult::Test(Err(_))
                     if self.cancel.is_cancelled() =>
                 {
+                    self.pending_open_after_extract = None;
                     let msg = i18n::tr(self.language, "Operation cancelled").to_owned();
                     self.shared.lock().unwrap().status = msg.clone();
                     self.toast = Some(msg);
                     self.last_error = None;
                 }
                 OpResult::Extract(Ok(sum)) => {
-                    self.toast = Some(i18n::trf(
-                        self.language,
-                        "Extracted {} files ({}) in {}s",
-                        &[
-                            &sum.files_processed.to_string(),
-                            &fmt_bytes(sum.bytes_processed),
-                            &format!("{:.2}", sum.elapsed_ms as f64 / 1000.0),
-                        ],
-                    ));
-                    self.last_error = None;
+                    if let Some(target_file) = self.pending_open_after_extract.take() {
+                        if let Err(err) = open_path_with_os(&target_file) {
+                            self.last_error = Some(err);
+                        } else {
+                            let name = target_file
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            self.toast = Some(name);
+                            self.last_error = None;
+                        }
+                    } else {
+                        self.toast = Some(i18n::trf(
+                            self.language,
+                            "Extracted {} files ({}) in {}s",
+                            &[
+                                &sum.files_processed.to_string(),
+                                &fmt_bytes(sum.bytes_processed),
+                                &format!("{:.2}", sum.elapsed_ms as f64 / 1000.0),
+                            ],
+                        ));
+                        self.last_error = None;
+                    }
                 }
                 OpResult::Extract(Err(e)) | OpResult::Test(Err(e)) => {
                     let retry = self.last_op.take();
@@ -1892,6 +1937,7 @@ impl RustyRarApp {
                 let show_up = filter_lower.is_empty() && !self.current_dir.is_empty();
                 let rows = build_dir_view(&listing.entries, &self.current_dir, &filter_lower);
                 let mut navigate_to: Option<String> = None;
+                let mut open_entry: Option<String> = None;
                 let mut menu_extract_here = false;
                 let mut menu_extract_to = false;
 
@@ -2098,8 +2144,12 @@ impl RustyRarApp {
                                         );
                                     }
                                 }
-                                if row.is_dir && resp.double_clicked() {
-                                    navigate_to = Some(row.full_path.clone());
+                                if resp.double_clicked() {
+                                    if row.is_dir {
+                                        navigate_to = Some(row.full_path.clone());
+                                    } else {
+                                        open_entry = Some(row.full_path.clone());
+                                    }
                                 }
                                 resp.context_menu(|ui| {
                                     if ui
@@ -2141,6 +2191,10 @@ impl RustyRarApp {
                     self.current_dir = next_dir;
                     self.selected.clear();
                     self.select_anchor = None;
+                } else if let Some(entry_path) = open_entry {
+                    if !busy {
+                        self.open_file_in_temp(listing.archive_path.clone(), entry_path);
+                    }
                 }
             } else {
                 ui.vertical_centered(|ui| {
@@ -2526,13 +2580,104 @@ impl RustyRarApp {
     }
 }
 
+impl Drop for RustyRarApp {
+    fn drop(&mut self) {
+        if let Some(dir) = self.preview_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn cleanup_stale_preview_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let cutoff = std::time::Duration::from_secs(60 * 60 * 24);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("rustyrar-preview-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if let Ok(modified) = meta.modified() {
+            if let Ok(age) = now.duration_since(modified) {
+                if age >= cutoff {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+}
+
+fn open_path_with_os(path: &std::path::Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("Extracted file not found: {}", path.display()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 impl eframe::App for RustyRarApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
         self.poll_shared();
         #[cfg(target_os = "macos")]
-        if let Some(path) = macos_open::take_opened_paths().into_iter().last() {
-            self.open_archive(path);
+        for action in macos_open::take_actions() {
+            match action {
+                macos_open::MacOsAction::OpenArchive(path) => {
+                    self.mode = LaunchMode::Normal(Some(path.clone()));
+                    self.open_archive(path);
+                }
+                macos_open::MacOsAction::Extract { archive, target } => {
+                    self.start_extract(archive, target, Vec::new(), true);
+                }
+                macos_open::MacOsAction::Create { output, inputs } => {
+                    self.start_create_direct(
+                        inputs,
+                        output,
+                        ArchiveFormat::Zip,
+                        CompressionLevel::Normal,
+                        None,
+                        false,
+                    );
+                }
+            }
+            ctx.request_repaint();
         }
         match self.mode {
             LaunchMode::QuickExtract { .. }
